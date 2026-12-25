@@ -43,7 +43,11 @@ void run_streaming_frame_reconstruction_scenario(void)
     stream.constant.cb_arg = (void *)&user_arg;
 
     // We don't expect any stream events or frames by default
+    // Transfer errors are sent only by ISOC streams, they are tested separately
     stream.constant.stream_cb = [](const uvc_host_stream_event_data_t *event, void *user_ctx) {
+        if (event->type == UVC_HOST_TRANSFER_ERROR) {
+            return;
+        }
         FAIL("Unexpected event " + std::to_string(event->type));
     };
     stream.constant.frame_cb = [](const uvc_host_frame_t *frame, void *user_ctx) -> bool {
@@ -495,7 +499,7 @@ SCENARIO("Isochronous stream frame reconstruction", "[streaming][isoc]")
         uvc_stream_t stream = {};
         stream.constant.cb_arg = (void *)&frame_callback_called;
         stream.constant.stream_cb = [](const uvc_host_stream_event_data_t *event, void *user_ctx) {
-            FAIL("Unexpected event " + std::to_string(event->type));
+            REQUIRE(event->type == UVC_HOST_TRANSFER_ERROR); // Sent for the corrupted frame
         };
         stream.constant.frame_cb = [](const uvc_host_frame_t *frame, void *user_ctx) -> bool {
             (*static_cast<int *>(user_ctx))++;
@@ -525,6 +529,58 @@ SCENARIO("Isochronous stream frame reconstruction", "[streaming][isoc]")
 
             THEN("Only the corrupted frame is discarded") {
                 REQUIRE(frame_callback_called == 1);
+            }
+        }
+
+        REQUIRE(uvc_frame_are_all_returned(&stream));
+        uvc_frame_free(&stream);
+    }
+
+    GIVEN("ISOC stream that counts transfer errors") {
+        struct test_context {
+            int frames;
+            int transfer_errors;
+        } ctx = {};
+        uvc_stream_t stream = {};
+        stream.constant.cb_arg = (void *)&ctx;
+        stream.constant.stream_cb = [](const uvc_host_stream_event_data_t *event, void *user_ctx) {
+            REQUIRE(event->type == UVC_HOST_TRANSFER_ERROR);
+            REQUIRE(event->transfer_error.error == ESP_ERR_INVALID_RESPONSE);
+            static_cast<test_context *>(user_ctx)->transfer_errors++;
+        };
+        stream.constant.frame_cb = [](const uvc_host_frame_t *frame, void *user_ctx) -> bool {
+            static_cast<test_context *>(user_ctx)->frames++;
+            return true;
+        };
+        REQUIRE(uvc_host_stream_unpause(&stream) == ESP_OK);
+        REQUIRE(uvc_frame_allocate(&stream, 1, 100 * 1024, 0, NULL) == ESP_OK);
+        uvc_frame_format_update(&stream, &logo_jpg_format);
+
+        WHEN("Frames without errors are received") {
+            test_streaming_isoc_send_frame(1024, &stream, std::span(logo_jpg), 0);
+            test_streaming_isoc_send_frame(1024, &stream, std::span(logo_jpg), 1);
+
+            THEN("No transfer error is reported") {
+                REQUIRE(ctx.frames == 2);
+                REQUIRE(ctx.transfer_errors == 0);
+            }
+        }
+
+        WHEN("A frame has an error in SoF and EoF") {
+            test_streaming_isoc_send_frame(1024, &stream, std::span(logo_jpg), 0, true, true);
+
+            THEN("The transfer error is reported once") {
+                REQUIRE(ctx.frames == 0);
+                REQUIRE(ctx.transfer_errors == 1);
+            }
+
+            AND_WHEN("The next frame is corrupted too") {
+                test_streaming_isoc_send_frame(1024, &stream, std::span(logo_jpg), 1, true);
+
+                THEN("The transfer error is reported for each frame") {
+                    REQUIRE(ctx.frames == 0);
+                    REQUIRE(ctx.transfer_errors == 2);
+                }
             }
         }
 

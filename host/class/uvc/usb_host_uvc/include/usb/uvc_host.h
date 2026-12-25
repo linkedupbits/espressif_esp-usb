@@ -111,7 +111,7 @@ typedef struct {
  * @brief UVC stream event types.
  */
 enum uvc_host_dev_event {
-    UVC_HOST_TRANSFER_ERROR,         /*!< USB transfer error */
+    UVC_HOST_TRANSFER_ERROR,         /*!< Frame discarded because of a USB transfer error or corrupted data (ISOC streams only). */
     UVC_HOST_DEVICE_DISCONNECTED,    /*!< Device was suddenly disconnected. The stream is stopped. */
     UVC_HOST_FRAME_BUFFER_OVERFLOW,  /*!< Frame discarded because it exceeded buffer space. */
     UVC_HOST_FRAME_BUFFER_UNDERFLOW, /*!< Frame discarded because no free buffer was available. */
@@ -128,7 +128,7 @@ typedef struct {
     enum uvc_host_dev_event type; /*!< Event type. */
     union {
         struct {
-            esp_err_t error;                   /*!< Error code from USB Host. */
+            esp_err_t error;                   /*!< ESP_FAIL: USB transfer error, ESP_ERR_INVALID_RESPONSE: invalid payload header or error reported by the camera. */
         } transfer_error;                      /*!< Data for UVC_HOST_TRANSFER_ERROR. */
         struct {
             uvc_host_stream_hdl_t stream_hdl;  /*!< Stream that was disconnected. */

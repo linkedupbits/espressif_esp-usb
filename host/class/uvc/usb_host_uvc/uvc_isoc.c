@@ -18,6 +18,33 @@
 static const char *TAG = "uvc-isoc";
 
 /**
+ * @brief Discard the current frame because of corrupted data and inform the user
+ *
+ * The event is sent only once per discarded frame, not for every corrupted packet.
+ *
+ * @param[in] uvc_stream UVC stream
+ * @param[in] error      Error code passed to the user
+ */
+static void isoc_discard_frame(uvc_stream_t *uvc_stream, esp_err_t error)
+{
+    if (uvc_stream->single_thread.skip_current_frame) {
+        return; // This frame is already being discarded
+    }
+    uvc_stream->single_thread.skip_current_frame = true;
+
+    uvc_host_stream_callback_t stream_cb = uvc_stream->constant.stream_cb;
+    if (stream_cb) {
+        const uvc_host_stream_event_data_t event = {
+            .type = UVC_HOST_TRANSFER_ERROR,
+            .transfer_error = {
+                .error = error,
+            },
+        };
+        stream_cb(&event, uvc_stream->constant.cb_arg);
+    }
+}
+
+/**
  * @brief Callback function for handling Isochronous USB transfers from a UVC camera.
  *
  * This function processes isochronous transfer packets, which may contain video frame data. The following key points
@@ -71,7 +98,7 @@ void isoc_transfer_callback(usb_transfer_t *transfer)
         case USB_TRANSFER_STATUS_OVERFLOW:
         case USB_TRANSFER_STATUS_STALL:
             ESP_LOGW(TAG, "usb err %d", isoc_desc->status);
-            uvc_stream->single_thread.skip_current_frame = true;
+            isoc_discard_frame(uvc_stream, ESP_FAIL);
             goto next_isoc_packet; // Data corrupted
 
         case USB_TRANSFER_STATUS_TIMED_OUT:
@@ -87,7 +114,7 @@ void isoc_transfer_callback(usb_transfer_t *transfer)
             ESP_LOGD(TAG, "invalid UVC payload header, %02x, %02x, len:%d", payload[0], payload[1], isoc_desc->actual_num_bytes);
             if (isoc_desc->actual_num_bytes != 0) {
                 // Only skip the frame if we received some data (otherwise it's just an empty packet, which is not an issue by itself)
-                uvc_stream->single_thread.skip_current_frame = true;
+                isoc_discard_frame(uvc_stream, ESP_ERR_INVALID_RESPONSE);
             }
             goto next_isoc_packet;
         }
@@ -101,14 +128,6 @@ void isoc_transfer_callback(usb_transfer_t *transfer)
             ESP_LOGD(TAG, "zero-length packet, skipping");
             goto next_isoc_packet;
         }
-
-#ifdef CONFIG_UVC_CHECK_PAYLOAD_HEADER_ERR
-        // Check for error flag
-        if (payload_header->bmHeaderInfo.error) {
-            ESP_LOGW(TAG, "frame error");
-            uvc_stream->single_thread.skip_current_frame = true;
-        }
-#endif // CONFIG_UVC_CHECK_PAYLOAD_HEADER_ERR
 
         // Data received after an EoF belong to a new frame, even if the camera did not toggle the Frame ID.
         // (Seen on a camera that sometimes skips a frame and does not toggle the Frame ID of the next one)
@@ -137,11 +156,7 @@ void isoc_transfer_callback(usb_transfer_t *transfer)
 
             // We detected start of new frame. Update Frame ID and start fetching this frame
             uvc_stream->single_thread.current_frame_id   = payload_header->bmHeaderInfo.frame_id;
-#ifdef CONFIG_UVC_CHECK_PAYLOAD_HEADER_ERR
-            uvc_stream->single_thread.skip_current_frame = payload_header->bmHeaderInfo.error;
-#else
             uvc_stream->single_thread.skip_current_frame = false;
-#endif // CONFIG_UVC_CHECK_PAYLOAD_HEADER_ERR
 
             // Check mjpeg frame start
             if (uvc_stream->dynamic.vs_format.format == UVC_VS_FORMAT_MJPEG &&
@@ -177,6 +192,14 @@ void isoc_transfer_callback(usb_transfer_t *transfer)
                 uvc_stream->single_thread.skip_current_frame = true;
             }
         }
+
+#ifdef CONFIG_UVC_CHECK_PAYLOAD_HEADER_ERR
+        // Check for error flag. It describes the frame of this packet, so it must be checked after the SoF detection
+        if (payload_header->bmHeaderInfo.error) {
+            ESP_LOGW(TAG, "frame error");
+            isoc_discard_frame(uvc_stream, ESP_ERR_INVALID_RESPONSE);
+        }
+#endif // CONFIG_UVC_CHECK_PAYLOAD_HEADER_ERR
 
         // Add received data to frame buffer
         if (!uvc_stream->single_thread.skip_current_frame) {

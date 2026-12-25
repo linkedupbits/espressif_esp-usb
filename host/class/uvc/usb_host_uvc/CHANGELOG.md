@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed `UVC_HOST_TRANSFER_ERROR` event never being sent. It is now sent once for each isochronous frame discarded because of a USB error, an invalid payload header or the error flag in the payload header
 - Fixed isochronous streams losing an intact frame when the camera does not toggle the Frame ID after an End of Frame. The frame was discarded and reported as `UVC_HOST_FRAME_BUFFER_OVERFLOW`
 
 ## [2.6.1] - 2026-12-01
