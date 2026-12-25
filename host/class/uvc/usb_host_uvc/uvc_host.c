@@ -72,6 +72,7 @@ typedef struct {
     EventGroupHandle_t driver_status;           /*!< Holds status of the driver */
     usb_transfer_t *ctrl_transfer;              /*!< CTRL (endpoint 0) transfer */
     SemaphoreHandle_t ctrl_mutex;               /*!< CTRL mutex */
+    bool ctrl_in_flight;                        /*!< CTRL transfer is submitted. Stays set after a timeout, until the transfer finishes */
     uvc_host_driver_event_callback_t user_cb;   /*!< Callback function to handle events */
     void *user_ctx;
     SLIST_HEAD(list_dev, uvc_host_stream_s) uvc_stream_list;   /*!< List of open streams */
@@ -1046,7 +1047,13 @@ esp_err_t uvc_host_stream_close(uvc_host_stream_hdl_t stream_hdl)
     esp_err_t release_ret;
     int retries = UVC_INTERFACE_RELEASE_RETRIES;
     while (true) {
-        release_ret = usb_host_interface_release(p_uvc_host_driver->usb_client_hdl, uvc_stream->constant.dev_hdl, uvc_stream->constant.bInterfaceNumber);
+        // A CTRL transfer of this device that timed out must finish first too, otherwise closing the device would abort
+        const bool ctrl_in_flight = UVC_ATOMIC_LOAD(p_uvc_host_driver->ctrl_in_flight) &&
+                                    p_uvc_host_driver->ctrl_transfer->device_handle == uvc_stream->constant.dev_hdl;
+        release_ret = ESP_ERR_INVALID_STATE;
+        if (!ctrl_in_flight) {
+            release_ret = usb_host_interface_release(p_uvc_host_driver->usb_client_hdl, uvc_stream->constant.dev_hdl, uvc_stream->constant.bInterfaceNumber);
+        }
         if (release_ret != ESP_ERR_INVALID_STATE || retries-- == 0) {
             break;
         }
@@ -1252,6 +1259,7 @@ static void ctrl_xfer_cb(usb_transfer_t *transfer)
 {
     ESP_LOGD(TAG, "ctrl xfer cb");
     assert(transfer->context);
+    UVC_ATOMIC_STORE(p_uvc_host_driver->ctrl_in_flight, false);
     xSemaphoreGive((SemaphoreHandle_t)transfer->context);
 }
 
@@ -1272,6 +1280,14 @@ esp_err_t uvc_host_usb_ctrl(uvc_host_stream_hdl_t stream_hdl, uint8_t bmRequestT
     if (!taken) {
         return ESP_ERR_TIMEOUT;
     }
+    if (UVC_ATOMIC_LOAD(p_uvc_host_driver->ctrl_in_flight)) {
+        // An earlier request timed out and its transfer has still not finished: it must not be reused
+        ESP_LOGW(TAG, "Previous CTRL transfer is still in flight");
+        xSemaphoreGive(p_uvc_host_driver->ctrl_mutex);
+        return ESP_ERR_TIMEOUT;
+    }
+    // A transfer that finished after its timeout has left its semaphore given
+    xSemaphoreTake((SemaphoreHandle_t)p_uvc_host_driver->ctrl_transfer->context, 0);
     usb_setup_packet_t *req = (usb_setup_packet_t *)(p_uvc_host_driver->ctrl_transfer->data_buffer);
     uint8_t *start_of_data = (uint8_t *)req + sizeof(usb_setup_packet_t);
     req->bmRequestType = bmRequestType;
@@ -1304,9 +1320,11 @@ esp_err_t uvc_host_usb_ctrl(uvc_host_stream_hdl_t stream_hdl, uint8_t bmRequestT
             vTaskDelay(pdMS_TO_TICKS(UVC_CTRL_RETRY_DELAY_MS));   // Let USBH recover EP0
         }
 
+        UVC_ATOMIC_STORE(p_uvc_host_driver->ctrl_in_flight, true);
         const esp_err_t sub = usb_host_transfer_submit_control(p_uvc_host_driver->usb_client_hdl,
                                                                p_uvc_host_driver->ctrl_transfer);
         if (sub != ESP_OK) {
+            UVC_ATOMIC_STORE(p_uvc_host_driver->ctrl_in_flight, false);
             // ESP_ERR_INVALID_STATE means the default pipe is still halted from an earlier
             // failure and USBH has not finished recovering it yet. Anything else is our fault.
             if (sub != ESP_ERR_INVALID_STATE) {

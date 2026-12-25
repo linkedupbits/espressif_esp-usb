@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Fixed `uvc_host_stream_close()` freeing USB transfers that are still in flight when the device stops responding. The function now waits up to 500 ms for the transfers to finish; if they do not, it returns `ESP_ERR_INVALID_STATE` and the stream stays open, so it can be closed again later
+- Fixed abort in `uvc_host_stream_close()` after a control request that the device did not answer. The function now waits for the control transfer in the same way
+- Fixed reusing the control transfer while it is still in flight after a timeout. New control requests return `ESP_ERR_TIMEOUT` until it finishes
 
 ## [2.6.1] - 2026-12-01
 

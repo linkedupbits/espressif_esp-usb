@@ -8,6 +8,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "usb/uvc_host.h"
+#include "esp_private/uvc_control.h"
 #include "uvc_types_priv.h" // For uvc_host_stream_s internals
 
 #include "mock_add_usb_device.h"
@@ -162,6 +163,44 @@ SCENARIO("Test mocked device opening and closing", "[opening]")
             REQUIRE(ESP_ERR_INVALID_STATE == uvc_host_stream_close(stream));
 
             // The transfers have finished, the stream can be closed now
+            REQUIRE(ESP_OK == test_uvc_host_stream_close(stream));
+        }
+
+        THEN("CTRL transfer that timed out keeps the stream open until it finishes") {
+            uvc_host_stream_hdl_t stream = nullptr;
+            REQUIRE(ESP_OK == test_uvc_host_stream_open(&stream_config, 0, &stream, true));
+
+            // The device does not respond: the transfer is submitted, but it does not finish
+            static usb_transfer_t *ctrl_transfer;
+            ctrl_transfer = nullptr;
+            usb_host_transfer_submit_control_AddCallback([](usb_host_client_handle_t client_hdl, usb_transfer_t *transfer, int call_count) -> esp_err_t {
+                ctrl_transfer = transfer;
+                return ESP_OK;
+            });
+            auto finish_ctrl_transfer = []() {
+                ctrl_transfer->status = USB_TRANSFER_STATUS_COMPLETED;
+                ctrl_transfer->actual_num_bytes = ctrl_transfer->num_bytes;
+                ctrl_transfer->callback(ctrl_transfer);
+            };
+            uint8_t data = 0;
+            auto get_ctrl = [&]() {
+                return uvc_host_usb_ctrl(stream, 0xA1, 0x86, 0x0200, 0x0100, sizeof(data), &data);
+            };
+            usb_host_transfer_submit_control_ExpectAnyArgsAndReturn(ESP_OK);
+            REQUIRE(ESP_ERR_TIMEOUT == get_ctrl());
+            REQUIRE(ctrl_transfer != nullptr);
+
+            // The transfer is still in flight: it is not submitted again and the device is not closed
+            REQUIRE(ESP_ERR_TIMEOUT == get_ctrl());
+            REQUIRE(ESP_ERR_INVALID_STATE == uvc_host_stream_close(stream));
+
+            // The late completion does not complete the next request
+            finish_ctrl_transfer();
+            usb_host_transfer_submit_control_ExpectAnyArgsAndReturn(ESP_OK);
+            REQUIRE(ESP_ERR_TIMEOUT == get_ctrl());
+
+            // All transfers have finished, the stream can be closed now
+            finish_ctrl_transfer();
             REQUIRE(ESP_OK == test_uvc_host_stream_close(stream));
         }
 

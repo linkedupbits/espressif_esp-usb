@@ -21,6 +21,7 @@ extern esp_os_spinlock_t uvc_lock;
 
 
 #define UVC_ATOMIC_LOAD(x)                __atomic_load_n(&x, __ATOMIC_SEQ_CST)
+#define UVC_ATOMIC_STORE(x, new_x)        __atomic_store_n(&x, new_x, __ATOMIC_SEQ_CST)
 #define UVC_ATOMIC_SET_IF_NULL(x, new_x)  ({ \
                                               __typeof__(x) expected = NULL; \
                                               __atomic_compare_exchange_n(&(x), &expected, (new_x), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); \
