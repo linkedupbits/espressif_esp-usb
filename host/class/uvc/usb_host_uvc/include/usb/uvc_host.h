@@ -233,7 +233,7 @@ esp_err_t uvc_host_install(const uvc_host_driver_config_t *driver_config);
  *
  * @return
  *      - ESP_OK on success
- *      - ESP_ERR_INVALID_STATE if the driver is not installed or not all streams are closed
+ *      - ESP_ERR_INVALID_STATE if the driver is not installed, not all streams are closed or a control request is still in flight
  *      - ESP_ERR_NOT_FINISHED if teardown does not complete within the internal timeout
  */
 esp_err_t uvc_host_uninstall(void);
@@ -259,6 +259,11 @@ esp_err_t uvc_host_handle_events(unsigned long timeout);
 /**
  * @brief Open a UVC-compliant stream.
  *
+ * @note If the device stops responding during this call, the function returns an error and the driver closes
+ *       the device by itself, once the unanswered control request finishes. This usually happens when the device is
+ *       disconnected or its port is powered off. Until then no other stream can be opened and the driver cannot be
+ *       uninstalled.
+ *
  * @param[in] stream_config Stream configuration structure.
  * @param[in] timeout Timeout in FreeRTOS ticks.
  * @param[out] stream_hdl_ret UVC stream handle output.
@@ -269,6 +274,7 @@ esp_err_t uvc_host_handle_events(unsigned long timeout);
  *      - ESP_ERR_INVALID_ARG if stream_config or stream_hdl_ret is NULL, or the frame buffer configuration is invalid
  *      - ESP_ERR_NO_MEM if there is not enough memory for the stream
  *      - ESP_ERR_NOT_FOUND if a stream matching the requested configuration is not found
+ *      - ESP_ERR_TIMEOUT if the device does not respond, or an earlier control request is still in flight
  *      - Other error codes from the USB Host library
  */
 esp_err_t uvc_host_stream_open(const uvc_host_stream_config_t *stream_config,

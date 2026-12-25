@@ -6,6 +6,7 @@
 
 #include <stdio.h>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "usb/uvc_host.h"
 #include "esp_private/uvc_control.h"
@@ -201,6 +202,96 @@ SCENARIO("Test mocked device opening and closing", "[opening]")
 
             // All transfers have finished, the stream can be closed now
             finish_ctrl_transfer();
+            REQUIRE(ESP_OK == test_uvc_host_stream_close(stream));
+        }
+
+        THEN("Opening a device that stops responding closes it after its CTRL transfer finishes") {
+            // Opening takes 4 requests. The device answers this many of them, and none after that
+            static int answered_requests;
+            answered_requests = GENERATE(0, 1, 2, 3);
+            CAPTURE(answered_requests);
+
+            static usb_transfer_t *ctrl_in_flight;
+            static usb_device_handle_t silent_dev;
+            static int released, silent_dev_closed, other_dev_closed;
+            ctrl_in_flight = nullptr;
+            silent_dev = nullptr;
+            released = silent_dev_closed = other_dev_closed = 0;
+
+            // USB Host library refuses to open a device that this client has already opened
+            usb_host_device_open_Stub([](usb_host_client_handle_t client_hdl, uint8_t dev_addr, usb_device_handle_t *dev_hdl_ret, int call_count) -> esp_err_t {
+                if (dev_addr == 1 && silent_dev != nullptr && silent_dev_closed == 0)
+                {
+                    return ESP_ERR_INVALID_STATE;
+                }
+                return usb_host_device_open_mock_callback(client_hdl, dev_addr, dev_hdl_ret, call_count);
+            });
+            usb_host_get_device_descriptor_Stub(usb_host_get_device_descriptor_mock_callback);
+            usb_host_get_active_config_descriptor_Stub(usb_host_get_active_config_descriptor_mock_callback);
+            usb_host_device_addr_list_fill_Stub(usb_host_device_addr_list_fill_mock_callback);
+            usb_host_device_info_Stub(usb_host_device_info_mock_callback);
+            usb_host_transfer_submit_control_Stub([](usb_host_client_handle_t client_hdl, usb_transfer_t *transfer, int call_count) -> esp_err_t {
+                if (answered_requests > 0)
+                {
+                    answered_requests--;
+                    return usb_host_transfer_submit_control_success_mock_callback(client_hdl, transfer, call_count);
+                }
+                ctrl_in_flight = transfer;
+                silent_dev = transfer->device_handle;
+                return ESP_OK;
+            });
+            usb_host_interface_release_Stub([](usb_host_client_handle_t client_hdl, usb_device_handle_t dev_hdl, uint8_t intf, int call_count) -> esp_err_t {
+                released++;
+                return ESP_OK;
+            });
+            // USB Host library aborts, if a device is closed with a CTRL transfer in flight
+            usb_host_device_close_Stub([](usb_host_client_handle_t client_hdl, usb_device_handle_t dev_hdl, int call_count) -> esp_err_t {
+                if (dev_hdl == silent_dev)
+                {
+                    CHECK(ctrl_in_flight == nullptr);
+                    silent_dev_closed++;
+                } else
+                {
+                    other_dev_closed++;
+                }
+                return usb_host_device_close_mock_callback(client_hdl, dev_hdl, call_count);
+            });
+
+            uvc_host_stream_hdl_t stream = nullptr;
+            stream_config.usb.dev_addr = 1;
+            usb_host_interface_claim_ExpectAnyArgsAndReturn(ESP_OK);
+            REQUIRE(ESP_ERR_TIMEOUT == uvc_host_stream_open(&stream_config, 0, &stream));
+            REQUIRE(stream == nullptr);
+            REQUIRE(ctrl_in_flight != nullptr);
+            CHECK(released == 0);
+            REQUIRE(silent_dev_closed == 0);
+
+            // Another device cannot be opened yet, but it has no transfer in flight and is closed at once
+            stream_config.usb.dev_addr = 2;
+            usb_host_interface_claim_ExpectAnyArgsAndReturn(ESP_OK);
+            REQUIRE(ESP_ERR_TIMEOUT == uvc_host_stream_open(&stream_config, 0, &stream));
+            REQUIRE(stream == nullptr);
+            CHECK(other_dev_closed == 1);
+            CHECK(released == 1);
+
+            // The driver still holds the silent device: it cannot be opened again
+            stream_config.usb.dev_addr = 1;
+            REQUIRE(ESP_ERR_NOT_FOUND == uvc_host_stream_open(&stream_config, 0, &stream));
+            REQUIRE(ESP_ERR_INVALID_STATE == uvc_host_uninstall());
+            REQUIRE(silent_dev_closed == 0);
+
+            // The transfer finishes, for example because the device was disconnected
+            usb_transfer_t *transfer = ctrl_in_flight;
+            ctrl_in_flight = nullptr;
+            transfer->status = USB_TRANSFER_STATUS_NO_DEVICE;
+            transfer->callback(transfer);
+            CHECK(silent_dev_closed == 1);
+            CHECK(released == 2);
+
+            // The device can be opened again
+            usb_host_interface_release_Stub(nullptr);
+            REQUIRE(ESP_OK == test_uvc_host_stream_open(&stream_config, 0, &stream, true));
+            usb_host_device_close_Stub(nullptr);
             REQUIRE(ESP_OK == test_uvc_host_stream_close(stream));
         }
 

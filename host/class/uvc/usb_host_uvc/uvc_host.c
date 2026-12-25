@@ -76,6 +76,7 @@ typedef struct {
     uvc_host_driver_event_callback_t user_cb;   /*!< Callback function to handle events */
     void *user_ctx;
     SLIST_HEAD(list_dev, uvc_host_stream_s) uvc_stream_list;   /*!< List of open streams */
+    SLIST_HEAD(list_failed, uvc_host_stream_s) failed_open_list; /*!< Streams that failed to open, removed when the CTRL transfer finishes */
 } uvc_host_driver_t;
 
 static uvc_host_driver_t *p_uvc_host_driver = NULL;
@@ -472,6 +473,34 @@ static void uvc_device_remove(uvc_stream_t *uvc_stream)
 }
 
 /**
+ * @brief Leave removal of a stream that failed to open to the CTRL transfer callback
+ *
+ * A device cannot be closed while its CTRL transfer is in flight. If the device stopped responding,
+ * the transfer finishes only when the device is disconnected or its port is powered off.
+ *
+ * @param[in] uvc_stream Stream that failed to open. It must not be in the list of open streams
+ * @return
+ *     - true:  CTRL transfer of this device is in flight. The stream must not be used by the caller anymore
+ *     - false: No CTRL transfer of this device is in flight. The caller must remove the stream
+ */
+static bool uvc_defer_failed_open(uvc_stream_t *uvc_stream)
+{
+    bool deferred = false;
+
+    // With the mutex taken, only a transfer that has timed out can be in flight
+    xSemaphoreTake(p_uvc_host_driver->ctrl_mutex, portMAX_DELAY);
+    UVC_ENTER_CRITICAL();
+    if (p_uvc_host_driver->ctrl_in_flight &&
+            p_uvc_host_driver->ctrl_transfer->device_handle == uvc_stream->constant.dev_hdl) {
+        SLIST_INSERT_HEAD(&p_uvc_host_driver->failed_open_list, uvc_stream, list_entry);
+        deferred = true;
+    }
+    UVC_EXIT_CRITICAL();
+    xSemaphoreGive(p_uvc_host_driver->ctrl_mutex);
+    return deferred;
+}
+
+/**
  * @brief Open USB device with requested VID/PID
  *
  * This function has two regular return paths:
@@ -750,6 +779,7 @@ esp_err_t uvc_host_install(const uvc_host_driver_config_t *driver_config)
 
     // Initialize UVC driver structure
     SLIST_INIT(&(uvc_obj->uvc_stream_list));
+    SLIST_INIT(&(uvc_obj->failed_open_list));
     uvc_obj->driver_status = driver_status;
     uvc_obj->open_close_mutex = mutex;
     uvc_obj->ctrl_mutex = ctrl_mutex;
@@ -809,7 +839,8 @@ esp_err_t uvc_host_uninstall()
     xSemaphoreTake(uvc_obj->ctrl_mutex, portMAX_DELAY); // Wait for all CTRL transfers to finish
 
     UVC_ENTER_CRITICAL();
-    if (SLIST_EMPTY(&uvc_obj->uvc_stream_list)) { // Check that device list is empty (all devices closed)
+    // Check that device list is empty (all devices closed) and that no device waits for its CTRL transfer to be closed
+    if (SLIST_EMPTY(&uvc_obj->uvc_stream_list) && !uvc_obj->ctrl_in_flight) {
         p_uvc_host_driver = NULL; // NULL static driver pointer: No open/close calls form this point
     } else {
         ret = ESP_ERR_INVALID_STATE;
@@ -992,6 +1023,10 @@ esp_err_t uvc_host_stream_open(const uvc_host_stream_config_t *stream_config, in
     return ESP_OK;
 
 err:
+    if (uvc_defer_failed_open(uvc_stream)) {
+        ESP_LOGW(TAG, "Device does not respond, it will be closed when its CTRL transfer finishes");
+        goto not_found;
+    }
     usb_host_interface_release(p_uvc_host_driver->usb_client_hdl, uvc_stream->constant.dev_hdl, uvc_stream->constant.bInterfaceNumber);
 claim_err:
     uvc_device_remove(uvc_stream); // Including transfers and frames free
@@ -1259,7 +1294,24 @@ static void ctrl_xfer_cb(usb_transfer_t *transfer)
 {
     ESP_LOGD(TAG, "ctrl xfer cb");
     assert(transfer->context);
-    UVC_ATOMIC_STORE(p_uvc_host_driver->ctrl_in_flight, false);
+
+    // Remove streams that failed to open because of this transfer. The transfer is reported as in flight until
+    // all of them are removed, so the driver cannot be uninstalled and the transfer cannot be reused meanwhile
+    while (true) {
+        UVC_ENTER_CRITICAL();
+        uvc_stream_t *uvc_stream = SLIST_FIRST(&p_uvc_host_driver->failed_open_list);
+        if (uvc_stream) {
+            SLIST_REMOVE_HEAD(&p_uvc_host_driver->failed_open_list, list_entry);
+        } else {
+            p_uvc_host_driver->ctrl_in_flight = false;
+        }
+        UVC_EXIT_CRITICAL();
+        if (uvc_stream == NULL) {
+            break;
+        }
+        usb_host_interface_release(p_uvc_host_driver->usb_client_hdl, uvc_stream->constant.dev_hdl, uvc_stream->constant.bInterfaceNumber);
+        uvc_device_remove(uvc_stream);
+    }
     xSemaphoreGive((SemaphoreHandle_t)transfer->context);
 }
 
