@@ -23,7 +23,8 @@ static const char *TAG = "uvc-isoc";
  * This function processes isochronous transfer packets, which may contain video frame data. The following key points
  * are handled in the transfer:
  *
- * - **Start of Frame (SoF)**: Detected by a change in Frame ID, which toggles between 0 and 1.
+ * - **Start of Frame (SoF)**: Detected by a change in Frame ID, which toggles between 0 and 1, or by data received
+ *   after an End of Frame.
  * - **End of Frame (EoF)**: Signaled in the packet header.
  * - **Transfer Characteristics**:
  *   - **No CRC**: Data corruption is possible.
@@ -109,7 +110,11 @@ void isoc_transfer_callback(usb_transfer_t *transfer)
         }
 #endif // CONFIG_UVC_CHECK_PAYLOAD_HEADER_ERR
 
-        const bool start_of_frame = (uvc_stream->single_thread.current_frame_id != payload_header->bmHeaderInfo.frame_id);
+        // Data received after an EoF belong to a new frame, even if the camera did not toggle the Frame ID.
+        // (Seen on a camera that sometimes skips a frame and does not toggle the Frame ID of the next one)
+        // If skip_current_frame is set, we are still inside a frame that is being discarded.
+        const bool no_open_frame = !UVC_ATOMIC_LOAD(uvc_stream->dynamic.current_frame) && !uvc_stream->single_thread.skip_current_frame;
+        const bool start_of_frame = (uvc_stream->single_thread.current_frame_id != payload_header->bmHeaderInfo.frame_id) || no_open_frame;
         if (start_of_frame) {
             /* A frame still open at the frame-ID toggle means the camera sent no EoF.
              * Deliver it here, while skip_current_frame still describes it. */
@@ -208,6 +213,9 @@ void isoc_transfer_callback(usb_transfer_t *transfer)
             // and we have a valid frame to pass to the user.
             const bool invoke_fb_callback = (uvc_stream->dynamic.streaming && uvc_stream->constant.frame_cb && this_frame && !uvc_stream->single_thread.skip_current_frame);
             UVC_EXIT_CRITICAL();
+
+            // The discarded frame ends here, the next data packet starts a new frame
+            uvc_stream->single_thread.skip_current_frame = false;
 
             if (invoke_fb_callback) {
                 return_frame = uvc_stream->constant.frame_cb(this_frame, uvc_stream->constant.cb_arg);

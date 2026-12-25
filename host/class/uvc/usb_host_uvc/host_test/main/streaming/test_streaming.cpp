@@ -490,6 +490,48 @@ SCENARIO("Isochronous stream frame reconstruction", "[streaming][isoc]")
     run_streaming_frame_reconstruction_scenario();
 
     /* ISOC specific tests */
+    GIVEN("ISOC stream with one frame buffer") {
+        int frame_callback_called = 0;
+        uvc_stream_t stream = {};
+        stream.constant.cb_arg = (void *)&frame_callback_called;
+        stream.constant.stream_cb = [](const uvc_host_stream_event_data_t *event, void *user_ctx) {
+            FAIL("Unexpected event " + std::to_string(event->type));
+        };
+        stream.constant.frame_cb = [](const uvc_host_frame_t *frame, void *user_ctx) -> bool {
+            (*static_cast<int *>(user_ctx))++;
+            REQUIRE(std::vector<uint8_t>(frame->data, frame->data + frame->data_len) ==
+                    std::vector<uint8_t>(logo_jpg.begin(), logo_jpg.end()));
+            return true;
+        };
+        REQUIRE(uvc_host_stream_unpause(&stream) == ESP_OK);
+        REQUIRE(uvc_frame_allocate(&stream, 1, 100 * 1024, 0, NULL) == ESP_OK);
+        uvc_frame_format_update(&stream, &logo_jpg_format);
+
+        WHEN("The Frame ID is not toggled after an End of Frame") {
+            test_streaming_isoc_send_frame(1024, &stream, std::span(logo_jpg), 0);
+            test_streaming_isoc_send_frame(1024, &stream, std::span(logo_jpg), 1);
+            test_streaming_isoc_send_frame(1024, &stream, std::span(logo_jpg), 1);
+            test_streaming_isoc_send_frame(1024, &stream, std::span(logo_jpg), 0);
+
+            THEN("All frames are received") {
+                REQUIRE(frame_callback_called == 4);
+            }
+        }
+
+        WHEN("The Frame ID is not toggled after a corrupted frame") {
+            test_streaming_isoc_send_frame(1024, &stream, std::span(logo_jpg), 0, true);
+            REQUIRE(frame_callback_called == 0);
+            test_streaming_isoc_send_frame(1024, &stream, std::span(logo_jpg), 0);
+
+            THEN("Only the corrupted frame is discarded") {
+                REQUIRE(frame_callback_called == 1);
+            }
+        }
+
+        REQUIRE(uvc_frame_are_all_returned(&stream));
+        uvc_frame_free(&stream);
+    }
+
     /*
     @todo ISOC test
     - Missed SoF
